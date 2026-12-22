@@ -20,7 +20,7 @@ PhishLens is an educational cybersecurity tool that analyzes URLs for potential 
 
 - **URL Security Scanner** — Analyze any URL for phishing indicators
 - **Explainable Risk Scoring** — Transparent, rule-based analysis with 0-100 risk score
-- **15+ Detection Rules** — Checks for IP addresses, brand impersonation, suspicious TLDs, URL shorteners, and more
+- **15 Detection Rules** — Checks for IP addresses, brand impersonation, suspicious TLDs, URL shorteners, and more
 - **Plain-English Explanations** — Every finding includes a clear description of why it's flagged
 - **Optional Threat Intelligence** — VirusTotal integration when API key is configured
 - **Scan History** — Browser-local history of previous scans
@@ -214,6 +214,7 @@ See the deployment section below for detailed instructions.
 - **No live checks**: Does not verify DNS records, SSL certificates, domain age, or page content
 - **No redirect following**: Does not follow URL redirects to check final destinations
 - **False positives**: Legitimate URLs may trigger warnings (e.g., long URLs, uncommon TLDs)
+- **Known brands only**: Impersonation checks cover a short list of global and Malaysian companies (see `api/domains.py`)
 - **False negatives**: Sophisticated phishing URLs may evade pattern-based detection
 - **VirusTotal limits**: Free tier allows 4 requests/minute, 500/day, 15,500/month
 

@@ -18,33 +18,20 @@ from typing import Optional
 from urllib.parse import unquote, urlparse
 
 try:
+    from .domains import SUSPICIOUS_TLDS, find_impersonation, official_brand, registered_domain, sign_in_words
     from .models import Finding, HeuristicResult, URLComponents
 except ImportError:
+    from domains import SUSPICIOUS_TLDS, find_impersonation, official_brand, registered_domain, sign_in_words
     from models import Finding, HeuristicResult, URLComponents
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
-SUSPICIOUS_TLDS: set[str] = {
-    ".tk", ".ml", ".ga", ".cf", ".gq",
-    ".buzz", ".top", ".xyz", ".club", ".work",
-    ".date", ".racing", ".win", ".bid", ".stream",
-    ".download", ".loan", ".men", ".click", ".link",
-    ".trade",
-}
-
 URL_SHORTENER_DOMAINS: set[str] = {
     "bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly",
     "is.gd", "buff.ly", "rebrand.ly", "short.io", "tiny.cc",
     "cutt.ly", "bl.ink", "lnkd.in", "rb.gy",
-}
-
-BRAND_KEYWORDS: set[str] = {
-    "google", "apple", "microsoft", "amazon", "paypal",
-    "netflix", "facebook", "instagram", "twitter", "linkedin",
-    "bank", "secure", "account", "login", "verify",
-    "update", "confirm",
 }
 
 SUSPICIOUS_PATH_SEGMENTS: set[str] = {
@@ -90,20 +77,10 @@ def extract_url_components(url: str) -> URLComponents:
 
 
 # ---------------------------------------------------------------------------
-# Helper: extract registered domain (simple heuristic)
+# Helpers: hostname
 # ---------------------------------------------------------------------------
 
-def _registered_domain(hostname: str) -> str:
-    """Return the last two labels of a hostname as a rough registered domain.
-
-    For example ``"sub.example.co.uk"`` ➜ ``"co.uk"`` – good enough for
-    brand-impersonation checks where we just need to know if a brand keyword
-    sits in the registrable part or in a subdomain / path.
-    """
-    parts = hostname.rstrip(".").split(".")
-    if len(parts) >= 2:
-        return ".".join(parts[-2:])
-    return hostname
+_registered_domain = registered_domain
 
 
 def _is_ip_address(hostname: str) -> bool:
@@ -221,9 +198,8 @@ def subdomain_depth_check(parsed, hostname: str, url: str) -> Optional[Finding]:
     """Flag domains with more than 3 subdomain levels."""
     if not hostname or _is_ip_address(hostname):
         return None
-    parts = hostname.rstrip(".").split(".")
-    # subdomain depth = total labels minus 2 (registered domain + TLD)
-    depth = max(0, len(parts) - 2)
+    # Everything in front of the registered domain
+    depth = hostname.rstrip(".").count(".") - registered_domain(hostname).count(".")
     if depth > 3:
         return Finding(
             id="subdomain_depth",
@@ -240,8 +216,11 @@ def subdomain_depth_check(parsed, hostname: str, url: str) -> Optional[Finding]:
 
 
 def at_symbol_check(parsed, hostname: str, url: str) -> Optional[Finding]:
-    """Flag URLs containing an @ symbol, which can redirect to a different domain."""
-    if "@" in url:
+    """Flag an @ before the hostname, which hides the real destination.
+
+    An @ later in the URL is harmless (``medium.com/@someone``).
+    """
+    if "@" in parsed.netloc:
         return Finding(
             id="at_symbol",
             title="@ symbol in URL",
@@ -283,9 +262,9 @@ def suspicious_chars_check(parsed, hostname: str, url: str) -> Optional[Finding]
     if _DOUBLE_ENCODE_RE.search(url):
         reasons.append("possible double-encoding (e.g. %252F)")
 
-    decoded = unquote(url)
-    if _HOMOGRAPH_RE.search(decoded):
-        reasons.append("homograph / look-alike Unicode characters")
+    # Hostname only: pages in Russian, Greek or Vietnamese have these letters in the path.
+    if _HOMOGRAPH_RE.search(unquote(hostname)):
+        reasons.append("look-alike Unicode characters in the domain")
 
     if reasons:
         return Finding(
@@ -302,65 +281,75 @@ def suspicious_chars_check(parsed, hostname: str, url: str) -> Optional[Finding]
     return None
 
 
+# kind -> (severity, score, what we saw)
+_IMPERSONATION: dict[str, tuple[str, int, str]] = {
+    "address": ("critical", 65, "The real {brand} address ('{seen}') is placed inside a different site's address."),
+    "misspelled": ("critical", 55, "'{seen}' is a disguised or misspelled version of {brand}."),
+    "name": ("high", 45, "The domain uses the {brand} name ('{seen}') but isn't one of the {brand} sites PhishLens knows."),
+    "subdomain": ("high", 45, "{brand} is named at the start of the address ('{seen}')."),
+    "path": ("high", 25, "{brand} is named after the slash ('{seen}') next to sign-in words."),
+}
+
+
+def _impersonation(parsed, hostname: str):
+    return find_impersonation(
+        hostname, parsed.path or "", parsed.username or "", _is_ip_address(hostname)
+    )
+
+
 def brand_impersonation_check(parsed, hostname: str, url: str) -> Optional[Finding]:
-    """Flag brand names that appear in subdomain/path but NOT as the registrable domain."""
-    if not hostname or _is_ip_address(hostname):
+    """Flag addresses that borrow a well-known company's name."""
+    hit = _impersonation(parsed, hostname)
+    if hit is None:
         return None
-
-    reg_domain = _registered_domain(hostname).lower()
-    # Remove the TLD part from registered domain for comparison
-    reg_domain_name = reg_domain.split(".")[0] if "." in reg_domain else reg_domain
-
-    # Check subdomains (everything before the registered domain)
-    parts = hostname.rstrip(".").lower().split(".")
-    subdomains = ".".join(parts[:-2]) if len(parts) > 2 else ""
-
-    path_lower = (parsed.path or "").lower()
-
-    matched_brands: list[str] = []
-    for brand in BRAND_KEYWORDS:
-        # Skip if the brand IS the registered domain name
-        if brand == reg_domain_name:
-            continue
-        if brand in subdomains or brand in path_lower:
-            matched_brands.append(brand)
-
-    if matched_brands:
-        brands_str = ", ".join(sorted(matched_brands))
-        return Finding(
-            id="brand_impersonation",
-            title="Possible brand impersonation",
-            description=(
-                f"The URL references well-known brand/keyword(s) ({brands_str}) "
-                "in the subdomain or path, but the actual registered domain is "
-                f"'{reg_domain}'. This is a common phishing technique to build "
-                "trust."
-            ),
-            severity="high",
-            score_impact=25,
-        )
-    return None
+    severity, score, seen = _IMPERSONATION[hit.kind]
+    if hit.kind == "subdomain" and not sign_in_words(hostname) and not sign_in_words(parsed.path or ""):
+        # e.g. maybank.jobs-portal.com: often a supplier's site, so only a weak signal.
+        severity, score = "low", 20
+    owner = hostname if _is_ip_address(hostname) else registered_domain(hostname)
+    return Finding(
+        id="brand_impersonation",
+        title=f"Possible {hit.brand.name} impersonation",
+        description=(
+            seen.format(brand=hit.brand.name, seen=hit.seen)
+            + f" The site you would actually visit is '{owner}'. "
+            "Open the company's site by typing its address yourself."
+        ),
+        severity=severity,
+        score_impact=score,
+    )
 
 
 def suspicious_path_check(parsed, hostname: str, url: str) -> Optional[Finding]:
-    """Flag paths containing sensitive-looking segments."""
-    path_parts = [
-        seg.lower() for seg in (parsed.path or "").split("/") if seg
+    """Flag sign-in and account words in the path, or stacked up in the domain."""
+    if official_brand(hostname) and not parsed.username:
+        return None  # a login page on the company's own site is normal
+    in_path = [
+        seg for seg in (parsed.path or "").lower().split("/") if seg in SUSPICIOUS_PATH_SEGMENTS
     ]
-    matched = [seg for seg in path_parts if seg in SUSPICIOUS_PATH_SEGMENTS]
-    if matched:
-        return Finding(
-            id="suspicious_path",
-            title="Sensitive path segments detected",
-            description=(
-                "The URL path contains segments associated with credential "
-                f"harvesting: {', '.join(matched)}. Combined with other "
-                "indicators this raises the risk level."
-            ),
-            severity="medium",
-            score_impact=10,
-        )
-    return None
+    in_host = [] if _is_ip_address(hostname) else sign_in_words(hostname)
+    impersonation = _impersonation(parsed, hostname)
+    # One such word in a domain is common (login.example.com). Several, or one
+    # beside a borrowed company name, is not.
+    if len(in_host) < 2 and not (impersonation and impersonation.kind != "path"):
+        in_host = []
+
+    score = 10 if in_path else 0
+    if in_host:
+        score += 35 if len(in_host) >= 3 else 20
+    if not score:
+        return None
+    words = ", ".join(dict.fromkeys(in_host + in_path))
+    return Finding(
+        id="suspicious_path",
+        title="Sign-in or account words in the address",
+        description=(
+            f"The address contains words often used to collect passwords: {words}. "
+            "Real sites use them too, so this matters most alongside other warnings."
+        ),
+        severity="medium",
+        score_impact=score,
+    )
 
 
 def punycode_check(parsed, hostname: str, url: str) -> Optional[Finding]:
